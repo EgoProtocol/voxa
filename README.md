@@ -23,7 +23,9 @@ Closing the window keeps Voxa running in the system tray. Right-click the tray i
 
 ## Privacy
 
-Voxa runs on your PC. Audio is sent to Groq only to be transcribed, using your own key.
+Voxa runs on your PC. Audio is sent to Groq only to be transcribed, using your own key. With AI clean-up or Command Mode on, the transcript (and, for Command Mode, the text you selected) is also sent to Groq.
+
+Your Groq key is encrypted with your Windows account (DPAPI) and never leaves the app's background process. The app window has no access to your files or to a shell: it can only ask for a fixed set of actions (record, transcribe, paste).
 
 ## Build it yourself
 

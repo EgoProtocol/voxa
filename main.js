@@ -1,17 +1,64 @@
-const { app, BrowserWindow, Tray, Menu, ipcMain, shell, nativeImage } = require('electron');
+'use strict';
+// Voxa main process.
+//
+// Security model: the window (renderer) is untrusted. It gets a narrow API from
+// preload.js and can only ask for specific actions (transcribe, paste, start the
+// key watcher...). It can no longer run arbitrary commands or touch arbitrary
+// files. Everything that runs code, touches the Groq key or writes to disk lives
+// here, and the PowerShell scripts ship with the app instead of being written to
+// disk by the window at runtime.
+const { app, BrowserWindow, Tray, Menu, ipcMain, shell, nativeImage, dialog, safeStorage, session } = require('electron');
 const path = require('path'), fs = require('fs'), os = require('os'), cp = require('child_process');
+const { pathToFileURL } = require('url');
+const G = require('./lib/guards');
+
+app.enableSandbox();
 if (!app.requestSingleInstanceLock()) { app.quit(); return; }
+
 let win, tray, quitting = false;
-const procs = new Map(); let pid = 0;
+const DATA = path.join(os.homedir(), '.voxa');
+const APP_URL = pathToFileURL(path.join(__dirname, 'index.html')).href;
+const DEFAULT_LOCAL_CMD = 'whisper-cli -m "%USERPROFILE%\\whisper\\ggml-base.en.bin" -f "{file}" -nt -np';
+const GROQ = 'https://api.groq.com/openai/v1';
+
+// Scripts must be read from a real folder: PowerShell can't read inside app.asar.
+const script = name => path.join(__dirname, 'scripts', name).replace(/app\.asar([\\/])/, 'app.asar.unpacked$1');
+const data = name => path.join(DATA, name);
+const isWin = process.platform === 'win32';
+const PS = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass'];
 
 function show() { if (!win) return; win.show(); win.focus(); }
+function emit(src, type, payload, gen) { if (win && !win.isDestroyed()) win.webContents.send('voxa:event', { src, type, data: payload, gen }); }
+const log = m => emit('main', 'log', String(m));
+
+/* ---------- window ---------- */
 app.on('second-instance', show);
+app.on('web-contents-created', (_, wc) => {
+  wc.on('will-navigate', e => e.preventDefault());
+  wc.on('will-redirect', e => e.preventDefault());
+  wc.on('will-attach-webview', e => e.preventDefault());
+  wc.setWindowOpenHandler(() => ({ action: 'deny' }));
+});
 
 app.whenReady().then(() => {
+  fs.mkdirSync(DATA, { recursive: true, mode: 0o700 });
+  const ses = session.defaultSession;
+  // Only the microphone (audio only) and writing to the clipboard from our own page.
+  ses.setPermissionRequestHandler((wc, perm, cb, d) => {
+    const own = G.sameDoc(d.requestingUrl || wc.getURL(), APP_URL);
+    const audioOnly = perm === 'media' && (d.mediaTypes || []).every(t => t === 'audio');
+    cb(own && (audioOnly || perm === 'clipboard-sanitized-write'));
+  });
+  ses.setPermissionCheckHandler((wc, perm, origin, d) =>
+    (perm === 'media' && (!d || !d.mediaType || d.mediaType === 'audio')) || perm === 'clipboard-sanitized-write');
+
   win = new BrowserWindow({
     width: 1040, height: 720, minWidth: 380, minHeight: 560, title: 'Voxa', autoHideMenuBar: true,
     icon: path.join(__dirname, 'tray.png'),
-    webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: false, nodeIntegration: false, sandbox: false }
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true, sandbox: true, nodeIntegration: false, webviewTag: false, spellcheck: false
+    }
   });
   win.setMenu(null);
   win.loadFile(path.join(__dirname, 'index.html'));
@@ -25,34 +72,241 @@ app.whenReady().then(() => {
   tray.on('click', show);
 });
 
-app.on('before-quit', () => { quitting = true; for (const p of procs.values()) { try { p.kill(); } catch {} } });
+app.on('before-quit', () => { quitting = true; for (const p of [watcher, overlay, recorder]) { try { p && p.kill(); } catch {} } });
 app.on('window-all-closed', () => {});
 
-const norm = p => p.replace(/^~/, os.homedir());
-ipcMain.handle('fs.readFile', async (_, p, enc) => { const b = await fs.promises.readFile(norm(p)); return enc ? b.toString('utf8') : new Uint8Array(b); });
-ipcMain.handle('fs.writeFile', async (_, p, d, enc) => { await fs.promises.writeFile(norm(p), typeof d === 'string' ? d : Buffer.from(d), enc || undefined); return true; });
-ipcMain.handle('fs.stat', async (_, p) => { const s = await fs.promises.stat(norm(p)); return { size: s.size, mtimeMs: s.mtimeMs }; });
-ipcMain.handle('fs.mkdir', async (_, p, o) => { await fs.promises.mkdir(norm(p), o); return true; });
-ipcMain.handle('fs.rm', async (_, p, o) => { await fs.promises.rm(norm(p), { force: true, ...(o || {}) }); return true; });
-ipcMain.handle('os.platform', () => process.platform === 'win32' ? 'win32' : process.platform);
-ipcMain.handle('os.homedir', () => os.homedir());
-ipcMain.handle('shell.openPath', async (_, p) => { const r = await shell.openPath(norm(p)); if (r) throw new Error(r); return true; });
-ipcMain.handle('win.show', () => { show(); return true; });
-ipcMain.handle('exec', (_, cmd, o) => new Promise(res => {
-  cp.exec(cmd, { timeout: (o && o.timeout) || 60000, windowsHide: true, maxBuffer: 64 * 1024 * 1024 }, (err, stdout, stderr) => {
-    res({ stdout: stdout || '', stderr: stderr || '', code: err ? (typeof err.code === 'number' ? err.code : 1) : 0 });
+/* ---------- IPC: only our own page may call, every argument is validated ---------- */
+function handle(ch, fn) {
+  ipcMain.handle('voxa:' + ch, async (e, ...a) => {
+    if (!e.senderFrame || !G.sameDoc(e.senderFrame.url, APP_URL)) throw new Error('Blocked: unknown sender');
+    return fn(...a);
   });
-}));
-ipcMain.handle('spawn', (e, cmd, args) => {
-  const id = ++pid, wc = e.sender;
-  const p = cp.spawn(cmd, args || [], { windowsHide: true });
-  procs.set(id, p);
-  const send = (ch, v) => { if (!wc.isDestroyed()) wc.send('proc', id, ch, v); };
-  p.stdout.setEncoding('utf8'); p.stderr.setEncoding('utf8');
-  p.stdout.on('data', c => send('stdout', c)); p.stderr.on('data', c => send('stderr', c));
-  p.on('error', er => send('error', er.message));
-  p.on('exit', c => { procs.delete(id); send('exit', c); });
-  return id;
+}
+
+/* ---------- storage ---------- */
+function writeAtomic(file, content, mode = 0o600) {
+  const tmp = file + '.tmp-' + process.pid;
+  fs.writeFileSync(tmp, content, { mode });
+  fs.renameSync(tmp, file);
+}
+const readOr = (file, fallback) => { try { return fs.readFileSync(file, 'utf8'); } catch { return fallback; } };
+
+// Groq key: encrypted with the OS keychain (DPAPI on Windows) when available.
+const KEY_FILE = data('groq-key.bin');
+function saveKey(key) {
+  if (!key) { try { fs.rmSync(KEY_FILE, { force: true }); } catch {} return; }
+  const enc = safeStorage.isEncryptionAvailable();
+  if (!enc) log('warning: OS encryption unavailable, the Groq key is stored unencrypted');
+  writeAtomic(KEY_FILE, JSON.stringify({ v: 1, enc, key: enc ? safeStorage.encryptString(key).toString('base64') : key }));
+}
+function loadKey() {
+  try {
+    const o = JSON.parse(fs.readFileSync(KEY_FILE, 'utf8'));
+    return o.enc ? safeStorage.decryptString(Buffer.from(o.key, 'base64')) : o.key;
+  } catch { return ''; }
+}
+
+// Local Whisper command: runs in a shell, so it needs the user's explicit OK in a
+// native dialog the window can't fake or click.
+const CMD_FILE = data('local-command.json');
+function localCmd() {
+  try { const o = JSON.parse(fs.readFileSync(CMD_FILE, 'utf8')); if (typeof o.cmd === 'string') return o; } catch {}
+  return { cmd: DEFAULT_LOCAL_CMD, approved: true };
+}
+function setLocalCmd(cmd, approved) { writeAtomic(CMD_FILE, JSON.stringify({ cmd, approved: !!approved })); }
+async function approveLocalCmd(cmd) {
+  if (cmd === DEFAULT_LOCAL_CMD) return true;
+  const r = await dialog.showMessageBox(win, {
+    type: 'warning', buttons: ['Cancel', 'Allow'], defaultId: 0, cancelId: 0, noLink: true,
+    title: 'Allow this command?',
+    message: 'Voxa will run this command every time you dictate with Local Whisper:',
+    detail: cmd + '\n\nOnly allow it if you typed it yourself and trust it.'
+  });
+  return r.response === 1;
+}
+
+// One-time migration: older versions kept the key and the command in voxa-data.json.
+function migrate(o) {
+  const c = o && o.cfg; if (!c) return false;
+  let changed = false;
+  if (typeof c.groqKey === 'string') { if (c.groqKey && !fs.existsSync(KEY_FILE)) saveKey(c.groqKey.trim()); delete c.groqKey; changed = true; }
+  if (typeof c.localCmd === 'string') {
+    if (!fs.existsSync(CMD_FILE) && c.localCmd && c.localCmd !== DEFAULT_LOCAL_CMD) setLocalCmd(c.localCmd, false);
+    delete c.localCmd; changed = true;
+  }
+  return changed;
+}
+
+handle('info', () => ({ platform: process.platform, dataDir: DATA.replace(/\\/g, '/') }));
+handle('store.load', () => {
+  const j = readOr(data('voxa-data.json'), null); if (!j) return null;
+  try { const o = JSON.parse(j); if (migrate(o)) writeAtomic(data('voxa-data.json'), JSON.stringify(o)); return JSON.stringify(o); }
+  catch { return null; }
 });
-ipcMain.handle('proc.write', (_, id, d) => { const p = procs.get(id); if (p && p.stdin.writable) p.stdin.write(d); return true; });
-ipcMain.handle('proc.kill', (_, id) => { const p = procs.get(id); if (p) { try { p.kill(); } catch {} } return true; });
+handle('store.save', json => {
+  const o = G.parseStore(json);   // throws on bad input
+  migrate(o);
+  writeAtomic(data('voxa-data.json'), JSON.stringify(o));
+  return true;
+});
+handle('secret.status', () => ({ set: !!loadKey(), encrypted: safeStorage.isEncryptionAvailable() }));
+handle('secret.set', key => {
+  key = String(key || '').trim();
+  if (key && !G.isGroqKey(key)) throw new Error('That does not look like a Groq key.');
+  saveKey(key); return { set: !!key };
+});
+handle('localCmd.get', () => localCmd());
+handle('localCmd.set', async cmd => {
+  cmd = G.cleanCmd(cmd);
+  const cur = localCmd(); if (cmd === cur.cmd && cur.approved) return cur;
+  const ok = await approveLocalCmd(cmd);
+  if (ok) setLocalCmd(cmd, true);
+  return ok ? { cmd, approved: true } : cur;
+});
+handle('openDataDir', async () => { const r = await shell.openPath(DATA); if (r) throw new Error(r); return true; });
+handle('win.show', () => { show(); return true; });
+
+/* ---------- transcription & AI (key never leaves this process) ---------- */
+async function groqError(r) {
+  const t = await r.text().catch(() => '');
+  try { return JSON.parse(t).error.message; } catch { return (t || 'Groq HTTP ' + r.status).slice(0, 200); }
+}
+async function audioBytes(source, bytes) {
+  if (source === 'web') { const b = G.wavBytes(bytes); writeAtomic(data('rec.wav'), b); return { buf: b, file: data('rec.wav') }; }
+  const file = data(G.audioName(source));
+  return { buf: await fs.promises.readFile(file), file };
+}
+handle('audio.secs', async source => {
+  const s = await fs.promises.stat(data(G.audioName(source)));
+  return Math.max(0, (s.size - 44) / 32000);
+});
+handle('transcribe', async (o = {}) => {
+  const { buf, file } = await audioBytes(o.source, o.bytes);
+  if (o.engine === 'local') {
+    const c = localCmd();
+    if (!c.approved) { if (!(await approveLocalCmd(c.cmd))) throw new Error('Local command not allowed. Check it in Settings.'); setLocalCmd(c.cmd, true); }
+    const r = await run(c.cmd.split('{file}').join(file), 180000);
+    if (r.code !== 0 && !r.stdout.trim()) throw new Error((r.stderr || 'Local command failed').slice(0, 200));
+    return r.stdout.replace(/\[[\d:.\s\->]+\]/g, '').replace(/\s+/g, ' ').trim();
+  }
+  const key = loadKey(); if (!key) throw new Error('Add a Groq key in Settings.');
+  const fd = new FormData();
+  fd.append('model', 'whisper-large-v3-turbo');
+  fd.append('response_format', 'text');
+  const lang = G.lang(o.lang); if (lang) fd.append('language', lang);
+  const hint = G.hint(o.hint); if (hint) fd.append('prompt', hint);
+  fd.append('file', new Blob([buf], { type: 'audio/wav' }), 'audio.wav');
+  const r = await fetch(GROQ + '/audio/transcriptions', { method: 'POST', headers: { Authorization: 'Bearer ' + key }, body: fd, signal: AbortSignal.timeout(60000) });
+  if (!r.ok) throw new Error(await groqError(r));
+  return (await r.text()).trim();
+});
+handle('chat', async (o = {}) => {
+  const key = loadKey(); if (!key) return null;
+  const model = o.big ? 'openai/gpt-oss-120b' : 'openai/gpt-oss-20b';
+  const r = await fetch(GROQ + '/chat/completions', {
+    method: 'POST', signal: AbortSignal.timeout(25000),
+    headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model, temperature: 0.2, reasoning_effort: 'low', max_completion_tokens: 2000, messages: [{ role: 'user', content: G.prompt(o.prompt) }] })
+  });
+  if (!r.ok) throw new Error(await groqError(r));
+  const j = await r.json();
+  const t = j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content;
+  if (!t) throw new Error((j.error && j.error.message) || 'empty reply');
+  return t.trim();
+});
+
+/* ---------- processes (fixed scripts only) ---------- */
+function run(cmd, timeout) {   // only for fixed commands and the user-approved local command
+  return new Promise(res => cp.exec(cmd, { timeout, windowsHide: true, maxBuffer: 64 * 1024 * 1024 },
+    (err, stdout, stderr) => res({ stdout: stdout || '', stderr: stderr || '', code: err ? (typeof err.code === 'number' ? err.code : 1) : 0 })));
+}
+function runFile(file, args, timeout) {
+  return new Promise(res => cp.execFile(file, args, { timeout, windowsHide: true, maxBuffer: 16 * 1024 * 1024 },
+    (err, stdout, stderr) => res({ stdout: stdout || '', stderr: stderr || '', code: err ? (typeof err.code === 'number' ? err.code : 1) : 0 })));
+}
+function lines(p, src, gen) {
+  let buf = '';
+  p.stdout.setEncoding('utf8'); p.stderr.setEncoding('utf8');
+  p.stdout.on('data', c => { buf += c; let i; while ((i = buf.indexOf('\n')) >= 0) { const l = buf.slice(0, i).trim(); buf = buf.slice(i + 1); if (l) emit(src, 'line', l, gen); } });
+  p.stderr.on('data', c => emit(src, 'stderr', c, gen));
+  p.on('error', e => emit(src, 'error', e.message, gen));
+}
+
+// Key watcher: global hook for the talk key, records while held, pastes on request.
+let watcher = null, wGen = 0;
+handle('watcher.start', (o = {}) => {
+  const keys = G.vkList(o.keys), mic = G.mic(o.mic);   // validate first, on every platform
+  if (!isWin) return false;
+  if (watcher) { const w = watcher; watcher = null; try { w.kill(); } catch {} }
+  const p = cp.spawn('powershell', [...PS, '-File', script('hold.ps1'), '-Keys', keys.join(','), '-Out', data('hold.wav'),
+    '-Flag', data('state.flag'), '-Mic', mic, '-Lock', o.lock === false ? '0' : '1'], { windowsHide: true });
+  const gen = ++wGen;
+  watcher = p; lines(p, 'watcher', gen);
+  p.on('exit', c => { if (watcher === p) { watcher = null; emit('watcher', 'exit', c, gen); } });
+  return gen;
+});
+handle('watcher.stop', () => { if (watcher) { const w = watcher; watcher = null; try { w.kill(); } catch {} } return true; });
+handle('watcher.paste', text => {
+  if (!watcher || !watcher.stdin.writable) return false;
+  writeAtomic(data('out.txt'), G.text(text)); watcher.stdin.write('P:' + data('out.txt') + '\n'); return true;
+});
+handle('watcher.enter', () => { if (watcher && watcher.stdin.writable) watcher.stdin.write('K:enter\n'); return true; });
+
+// Recording pill shown at the bottom of the screen.
+let overlay = null;
+handle('overlay.start', () => {
+  if (!isWin) return false;
+  if (overlay) { try { overlay.kill(); } catch {} overlay = null; }
+  writeAtomic(data('state.flag'), 'idle', 0o644);
+  const p = cp.spawn('powershell', [...PS, '-STA', '-File', script('overlay.ps1'), '-Flag', data('state.flag')], { windowsHide: true });
+  overlay = p; lines(p, 'overlay');
+  p.on('exit', c => { if (overlay === p) { overlay = null; emit('overlay', 'exit', c); } });
+  return true;
+});
+handle('overlay.state', s => { if (isWin) fs.promises.writeFile(data('state.flag'), G.phase(s)).catch(() => {}); return true; });
+
+// Fallback recorder when the browser mic API is unavailable.
+let recorder = null;
+handle('recorder.start', async () => {
+  if (!isWin) throw new Error('Native recorder is Windows only');
+  if (recorder) { try { recorder.kill(); } catch {} }
+  try { fs.rmSync(data('native.wav'), { force: true }); } catch {}
+  const p = cp.spawn('powershell', [...PS, '-File', script('rec.ps1'), '-Out', data('native.wav')], { windowsHide: true });
+  recorder = p;
+  let out = '', err = '';
+  p.stdout.setEncoding('utf8'); p.stderr.setEncoding('utf8');
+  p.stdout.on('data', c => out += c); p.stderr.on('data', c => err += c);
+  for (let i = 0; i < 40 && !out.includes('recording'); i++) { await new Promise(r => setTimeout(r, 100)); if (err || p.exitCode !== null) break; }
+  if (!out.includes('recording')) { try { p.kill(); } catch {} recorder = null; throw new Error(err.slice(0, 160) || 'Windows recorder did not start'); }
+  return true;
+});
+handle('recorder.stop', async () => {
+  const p = recorder; if (!p) throw new Error('Not recording');
+  recorder = null;
+  const done = new Promise(r => p.on('exit', r));
+  p.stdin.write('\n');
+  await Promise.race([done, new Promise(r => setTimeout(r, 10000))]);
+  const b = await fs.promises.readFile(data('native.wav'));
+  return { secs: Math.max(0, (b.length - 44) / 32000) };
+});
+
+// Command Mode: copy the current selection in the active app.
+handle('selection.grab', async () => {
+  let r;
+  if (isWin) r = await runFile('powershell', [...PS, '-STA', '-Command',
+    "Set-Clipboard -Value ' ';Add-Type -AssemblyName System.Windows.Forms;[System.Windows.Forms.SendKeys]::SendWait('^c');Start-Sleep -Milliseconds 180;Get-Clipboard -Raw"], 8000);
+  else if (process.platform === 'darwin') r = await run(`printf ' ' | pbcopy; osascript -e 'tell application "System Events" to keystroke "c" using command down'; sleep 0.2; pbpaste`, 8000);
+  else r = await run('xdotool key ctrl+c; sleep 0.2; xclip -o -selection clipboard', 8000);
+  return r.stdout.trim();
+});
+
+// Paste fallback (used when the key watcher isn't running).
+handle('paste', async text => {
+  const f = data('out.txt'); writeAtomic(f, G.text(text));
+  let r;
+  if (isWin) r = await runFile('powershell', [...PS, '-STA', '-File', script('paste.ps1'), '-F', f], 15000);
+  else if (process.platform === 'darwin') r = await runFile('sh', ['-c', 'pbcopy < "$1" && osascript -e \'tell application "System Events" to keystroke "v" using command down\'', 'sh', f], 10000);
+  else r = await runFile('sh', ['-c', 'xclip -selection clipboard < "$1" && xdotool key ctrl+v', 'sh', f], 10000);
+  if (r.code !== 0) throw new Error((r.stderr || 'paste failed (exit ' + r.code + ')').slice(0, 200));
+  return true;
+});
