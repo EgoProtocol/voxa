@@ -42,19 +42,49 @@ public static class KH {
   });
   t.IsBackground=true; t.Start();
  }
- public static void PasteFile(string path){
-  string text=System.IO.File.ReadAllText(path,System.Text.Encoding.UTF8);
+ [DllImport("user32.dll")] static extern uint GetClipboardSequenceNumber();
+ // Runs a clipboard action on an STA thread, retrying while another app holds the clipboard.
+ static void OnSta(ThreadStart a){
   Exception err=null;
   for(int i=0;i<5;i++){
    err=null;
-   Thread t=new Thread(delegate(){ try{ Clipboard.SetText(text,TextDataFormat.UnicodeText); }catch(Exception e){ err=e; } });
+   Thread t=new Thread(delegate(){ try{ a(); }catch(Exception e){ err=e; } });
    t.SetApartmentState(ApartmentState.STA); t.Start(); t.Join();
-   if(err==null) break;
+   if(err==null) return;
    Thread.Sleep(40);
   }
-  if(err!=null) throw err;
+  throw err;
+ }
+ // Copy of whatever the user had on the clipboard, so it can be put back after pasting.
+ static DataObject Snapshot(){
+  try{
+   IDataObject o=Clipboard.GetDataObject(); if(o==null) return null;
+   DataObject keep=new DataObject();
+   foreach(string f in o.GetFormats(false)){ try{ object d=o.GetData(f,false); if(d!=null) keep.SetData(f,d); }catch(Exception){} }
+   return keep.GetFormats(false).Length>0 ? keep : null;
+  }catch(Exception){ return null; }
+ }
+ // Keeps Voxa's text out of Windows clipboard history (Win+V), cloud clipboard and clipboard managers.
+ static void Private(DataObject d){
+  d.SetData("ExcludeClipboardContentFromMonitorProcessing",new System.IO.MemoryStream(new byte[4]));
+  d.SetData("CanIncludeInClipboardHistory",new System.IO.MemoryStream(BitConverter.GetBytes(0)));
+  d.SetData("CanUploadToCloudClipboard",new System.IO.MemoryStream(BitConverter.GetBytes(0)));
+ }
+ static Thread restoring;
+ public static void PasteFile(string path){
+  string text=System.IO.File.ReadAllText(path,System.Text.Encoding.UTF8);
+  if(restoring!=null) restoring.Join();
+  DataObject keep=null; uint seq=0;
+  OnSta(delegate(){ keep=Snapshot(); DataObject d=new DataObject(); d.SetText(text,TextDataFormat.UnicodeText); Private(d); Clipboard.SetDataObject(d,true); seq=GetClipboardSequenceNumber(); });
   Thread.Sleep(30);
   UIntPtr mk=new UIntPtr(0x564F5841u); keybd_event(0x11,0,0,mk); keybd_event(0x56,0,0,mk); keybd_event(0x56,0,2,mk); keybd_event(0x11,0,2,mk);
+  // Put the user's clipboard back once the app has had time to paste. Skipped if something
+  // else was copied in the meantime.
+  restoring=new Thread(delegate(){
+   Thread.Sleep(600);
+   try{ if(GetClipboardSequenceNumber()==seq) OnSta(delegate(){ if(keep!=null){ Private(keep); Clipboard.SetDataObject(keep,true); } else Clipboard.Clear(); }); }catch(Exception){}
+  });
+  restoring.IsBackground=true; restoring.Start();
  }
  public static void ReadStdin(){
   Thread r=new Thread(delegate(){

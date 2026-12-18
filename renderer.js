@@ -58,10 +58,10 @@ document.addEventListener('click',e=>{const b=e.target.closest('[data-mode]');if
 function renderRows(){
  $('#dictRows').innerHTML=st.dict.map((d,i)=>`<div class="row"><input value="${esc(d.from)}" data-d="${i}" data-k="from"><input value="${esc(d.to)}" data-d="${i}" data-k="to"><button data-dx="${i}">Remove</button></div>`).join('')||'<div class="empty">No words yet.</div>';
  $('#snipRows').innerHTML=st.snips.map((d,i)=>`<div class="row"><input value="${esc(d.trigger)}" data-s="${i}" data-k="trigger"><input value="${esc(d.text)}" data-s="${i}" data-k="text"><button data-sx="${i}">Remove</button></div>`).join('')||'<div class="empty">No snippets yet.</div>'}
-document.addEventListener('change',e=>{const t=e.target;if(t.dataset.d){st.dict[t.dataset.d][t.dataset.k]=t.value;save()}if(t.dataset.s){st.snips[t.dataset.s][t.dataset.k]=t.value;save()}});
+document.addEventListener('change',e=>{const t=e.target;if(t.dataset.d){st.dict[t.dataset.d][t.dataset.k]=t.value;save()}if(t.dataset.s){let v=t.value;if(t.dataset.k==='trigger'){v=T.cleanTrigger(v);if(!v){toast('A trigger needs at least 2 characters, with a letter or digit.');t.value=st.snips[t.dataset.s].trigger;return}t.value=v}st.snips[t.dataset.s][t.dataset.k]=v;save()}});
 document.addEventListener('click',e=>{const a=e.target.closest('[data-dx]'),b=e.target.closest('[data-sx]');if(a){st.dict.splice(+a.dataset.dx,1);save();renderRows()}if(b){st.snips.splice(+b.dataset.sx,1);save();renderRows()}});
 $('#dictAdd').onsubmit=e=>{e.preventDefault();st.dict.unshift({from:$('#dFrom').value.trim(),to:$('#dTo').value.trim()});$('#dFrom').value=$('#dTo').value='';save();renderRows()};
-$('#snipAdd').onsubmit=e=>{e.preventDefault();st.snips.unshift({trigger:$('#sTrig').value.trim(),text:$('#sText').value});$('#sTrig').value=$('#sText').value='';save();renderRows()};
+$('#snipAdd').onsubmit=e=>{e.preventDefault();const tg=T.cleanTrigger($('#sTrig').value);if(!tg)return toast('A trigger needs at least 2 characters, with a letter or digit.');st.snips.unshift({trigger:tg,text:$('#sText').value});$('#sTrig').value=$('#sText').value='';save();renderRows()};
 function bindSettings(){const c=st.cfg;
  for(const k of ['engine','lang','wake'])$('#'+k).value=c[k];$('#localCmd').value=c.localCmd;bindKey();
  $('#customTxt').value=c.custom;$('#autoPaste').checked=c.autoPaste;$('#aiClean').checked=c.aiClean;$('#notify').checked=c.notify;$('#hands').checked=c.hands!==false;$('#wakeEx').textContent=c.wake;
@@ -127,7 +127,7 @@ $('#keyCap').onclick=()=>{watcher=null;wReady=false;D&&D.watcher.stop().catch(()
   down.add(e.code);b.textContent=[...down].map(keyName).join(' + ');if(!isModCode(e.code))setTimeout(()=>end(true),120)};
  const onU=e=>{e.preventDefault();e.stopPropagation();if(down.size&&[...down].every(isModCode))end(true)};
  addEventListener('keydown',onD,true);addEventListener('keyup',onU,true)};
-let watcher=null,holdSkip=false,wReady=false,wErr='';
+let watcher=null,wReady=false,wErr='';const holdQ=[];let holdBusy=false,keyHeld=false,contNext=false,lastOut='';
 async function startWatcher(){if(!full||!isWin())return;watcher=null;wReady=false;micsTmp=[];wErr='';
  const vks=st.cfg.holdKeys.map(vkOf).filter(Boolean);if(!vks.length){D.watcher.stop().catch(()=>{});return}
  try{watcher=await D.watcher.start({keys:vks,mic:st.cfg.mic||'',lock:st.cfg.hands!==false})||null}catch(e){log('cannot start key watcher: '+e.message);return}
@@ -147,14 +147,16 @@ function onHold(l){if(l.startsWith('mic|')){micsTmp.push(l.split('|').slice(2).j
  if(l==='ready'){mics=micsTmp;renderMics();wReady=true;status();log('key watcher ready, '+mics.length+' microphones');return}
  if(l==='pasted'||l.startsWith('pasteerr')){if(pendingPaste){pendingPaste(l);pendingPaste=null}return}
  if(l.startsWith('warn')){log(l);return}if(l==='hookfail'){log('keyboard hook failed: the key will still type');return}
- if(l==='DOWN'){log('key down');if(phase==='idle'){holdSkip=false;phase='rec';t0=performance.now();ui()}else holdSkip=true;return}
- if(l==='SAVED'){log('key released');if(holdSkip||phase!=='rec'){holdSkip=false;return}holdProcess()}}
-async function holdProcess(){phase='busy';ui();const t1=performance.now();
- try{const secs=await D.audioSecs('hold');log('recorded '+secs.toFixed(1)+'s');
+ if(l==='DOWN'){log('key down');keyHeld=true;contNext=holdBusy;if(phase==='idle'){phase='rec';t0=performance.now();ui()}else log('recording while the previous dictation is processed: it will follow it');return}
+ if(l.startsWith('SAVED')){log('key released');keyHeld=false;holdQ.push({src:l.split(' ')[1]||'hold',cont:contNext});contNext=false;drainHold()}}
+async function drainHold(){if(holdBusy)return;holdBusy=true;
+ try{while(holdQ.length){const j=holdQ.shift();await holdProcess(j.src,j.cont);if(keyHeld&&phase==='idle'){phase='rec';ui()}}}finally{holdBusy=false}}
+async function holdProcess(src,cont){phase='busy';ui();const t1=performance.now();
+ try{const secs=await D.audioSecs(src);log('recorded '+secs.toFixed(1)+'s');
   if(secs<.4){phase='idle';ui();return}
-  const raw=await transcribe({source:'hold',secs});log('heard in '+Math.round(performance.now()-t1)+' ms: '+raw);
+  const raw=await transcribe({source:src,secs});log('heard in '+Math.round(performance.now()-t1)+' ms: '+raw);
   if(!raw){phase='idle';ui();toast('Heard nothing. Check your microphone.');return}
-  await finish(raw,secs,t1)}
+  await finish(raw,secs,t1,cont)}
  catch(e){console.error(e);phase='idle';ui();toast('Something went wrong: '+(e.message||e))}}
 async function nativeMic(){await D.recorder.start();
  return {stop:async()=>{const r=await D.recorder.stop();return {source:'native',secs:r.secs}}}}
@@ -189,34 +191,39 @@ async function stop(){const c=st.cfg;phase='busy';ui();
  catch(e){console.error(e);phase='idle';ui();toast('Something went wrong: '+(e.message||e))}}
 
 /* ---------- processing ---------- */
-const FILL=/\b(um+|uh+|erm|uhm|you know|i mean|sort of|kind of)\b[,.]?\s*/gi;
-function applyDict(s){for(const d of st.dict){if(!d.from)continue;s=s.replace(new RegExp('\\b'+d.from.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')+'\\b','gi'),d.to)}return s}
-function applySnips(s){for(const n of st.snips){if(!n.trigger)continue;const re=new RegExp('\\b'+n.trigger.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')+'\\b[.!]?','gi');s=s.replace(re,n.text)}return s}
-function basic(s){s=s.replace(FILL,'').replace(/\s+([,.!?])/g,'$1').replace(/\s{2,}/g,' ').trim();if(!s)return s;s=s[0].toUpperCase()+s.slice(1);if(!/[.!?]$/.test(s))s+='.';return s}
-const fails={};
+const T=window.VoxaText,FILL=T.FILL;
+const applyDict=s=>T.applyDict(s,st.dict);
+const basic=T.basic;
+// After errors (rate limit, network), pause the AI clean-up for a while instead of turning it off
+// until restart, and tell the user each time the basic clean-up is used instead.
+const backoff=T.makeBackoff();let aiPauseShown=0;
 async function groqChat(prompt,big){const c=st.cfg,model=big?'big':'small';
- if(c.engine!=='groq'||!full||!keyOk||(fails[model]||0)>=2)return null;
- try{return await D.chat({big:!!big,prompt})}catch(e){fails[model]=(fails[model]||0)+1;throw e}}
+ if(c.engine!=='groq'||!full||!keyOk)return null;
+ if(!backoff.ready(model)){const b=backoff.get(model);if(aiPauseShown!==b.until){aiPauseShown=b.until;toast('AI clean-up paused for '+Math.ceil((b.until-Date.now())/1000)+' s after errors ('+b.err+'). Using basic clean-up.')}return null}
+ try{const t=await D.chat({big:!!big,prompt});backoff.ok(model);return t}
+ catch(e){const b=backoff.fail(model,e.message);aiPauseShown=b.until;toast('AI clean-up failed: '+String(e.message).slice(0,140)+(b.until?' Pausing it for '+Math.round((b.until-Date.now())/1000)+' s.':' Using basic clean-up.'));throw e}}
 async function ai(prompt,big){try{const t=await groqChat(prompt,big);if(t)return t}catch(e){log('fast cleanup failed: '+e.message)}
  if(!sample)return null;try{const r=await sample(prompt,{modelTier:'quick'});return r.text.trim()}catch(e){if(e?.code==='not_granted')sample=null;console.warn(e);return null}}
 async function grabSelection(){if(!full)return '';try{return await D.grabSelection()}catch{return ''}}
-const SMART='Also: if the speaker corrects themselves ("actually", "I mean", "no wait", "scratch that"), keep only the corrected version. If they list things with number or sequence words ("one … two …", "first … second …"), format them as a numbered list with one item per line. Keep the tokens [[NL]] and [[NP]] exactly as written.';
+const SMART='Also: if the speaker corrects themselves ("actually", "I mean", "no wait", "scratch that"), keep only the corrected version. If they list things with number or sequence words ("one … two …", "first … second …"), format them as a numbered list with one item per line. Keep the tokens [[NL]], [[NP]] and [[S0]], [[S1]]... exactly as written.';
 const NEEDAI=/\b(actually|i mean|no wait|scratch that|rather)\b|\b(one|first)\b.*\b(two|second)\b/i;
 function voiceCmds(s){let enter=false;
  s=s.replace(/[\s,.]*\b(press|hit)\s+enter\b[\s.!]*$/i,()=>{enter=true;return ''});
  s=s.replace(/[\s,.]*\bnew\s+paragraph\b[\s,.]*/gi,' [[NP]] ').replace(/[\s,.]*\b(new\s+line|next\s+line)\b[\s,.]*/gi,' [[NL]] ');
  return {s:s.trim(),enter}}
 function fixTokens(s){return s.replace(/\s*\[\[NP\]\]\s*/g,'\n\n').replace(/\s*\[\[NL\]\]\s*/g,'\n').replace(/(\n)([a-z])/g,(m,a,b)=>a+b.toUpperCase()).trim()}
-async function finish(raw,secs,t1){const c=st.cfg;let out;const tf=performance.now();let enter=false,trail='';
+async function finish(raw,secs,t1,cont){const c=st.cfg;let out;const tf=performance.now();let enter=false,trail='';
  const wk=new RegExp('^\\s*(hey|ok|okay)[,]?\\s+'+c.wake.replace(/[^\w]/g,'')+'[,.!]?\\s*','i');
  if(wk.test(raw)){const ins=raw.replace(wk,'');setState('Thinking…');const sel=await grabSelection();
   out=await ai(sel?`You are a writing assistant inside a dictation app. Apply this spoken instruction to the selected text and return ONLY the rewritten text, nothing else.\nInstruction: ${ins}\nSelected text:\n"""${sel}"""`:`You are a writing assistant inside a dictation app. Do what this spoken instruction asks and return ONLY the text to insert at the cursor, nothing else (no preamble, no quotes).\nInstruction: ${ins}`,true);
   if(out==null){phase='idle';ui();toast(c.engine==='groq'?'Command Mode could not reach Groq. Check your key and try again.':'Command Mode needs the Groq engine. Pick it in Settings.');return}}
- else{const vc=voiceCmds(raw);enter=vc.enter;let s=applySnips(applyDict(vc.s));s=s.replace(/(\[\[N[PL]\]\]\s*)+$/,m=>{trail=m.includes('NP')?'\n\n':'\n';return ''});const m=MODES.find(x=>x.id===c.mode);
-  if(c.mode==='raw'||!c.aiClean||(c.mode==='clean'&&words(s)<7&&!NEEDAI.test(s)))out=c.mode==='raw'?s:basic(s);
+ else{const vc=voiceCmds(raw);enter=vc.enter;const sn=T.tokenizeSnips(applyDict(vc.s),st.snips);let s=sn.s;s=s.replace(/(\[\[N[PL]\]\]\s*)+$/,m=>{trail=m.includes('NP')?'\n\n':'\n';return ''});const m=MODES.find(x=>x.id===c.mode);
+  if(T.onlySnips(s))out=s;
+  else if(c.mode==='raw'||!c.aiClean||(c.mode==='clean'&&words(s)<7&&!NEEDAI.test(s)))out=c.mode==='raw'?s:basic(s);
   else{setState('Polishing…');const instr=c.mode==='custom'?c.custom:m.p;const terms=st.dict.map(d=>d.to).join(', ');
    out=await ai(`${instr}\nSpell these terms exactly: ${terms||'(none)'}.\nKeep any URLs or snippet text exactly as written. ${SMART}\nReturn ONLY the final text with no preamble, quotes or explanation.\nDictated text:\n"""${s}"""`,c.mode==='email'||c.mode==='custom');
-   if(out==null)out=basic(s);out=applyDict(out)}out=fixTokens(out)+trail}
+   if(out==null||!T.hasAllSnips(out,sn.list))out=basic(s);out=applyDict(out)}out=T.restoreSnips(fixTokens(out),sn.list)+trail}
+ if(cont)out=T.joinContinuation(lastOut,out);lastOut=out;
  const h={t:Date.now(),raw,out,words:words(out),rw:words(raw),secs,mode:c.mode};st.hist.unshift(h);st.hist=st.hist.slice(0,500);if(c.engine==='groq'){(st.use=st.use||[]).push({t:h.t,secs});st.use.sort((a,b)=>a.t-b.t)}save();renderRecent();
  if(c.autoPaste&&full){setState('Pasting…');const tp=performance.now();const ok=await paste(out);if(ok&&enter&&watcher){try{await D.watcher.enter()}catch{}}log('cleanup '+Math.round(tp-tf)+' ms, paste '+Math.round(performance.now()-tp)+' ms'+(t1?', total '+Math.round(performance.now()-t1)+' ms':''));if(c.notify&&ok)D.notification?.show({body:'Pasted '+h.words+' words'}).catch(()=>{})}
  phase='idle';ui();$('#live').textContent=out}

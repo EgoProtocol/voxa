@@ -232,10 +232,10 @@ function runFile(file, args, timeout) {
   return new Promise(res => cp.execFile(file, args, { timeout, windowsHide: true, maxBuffer: 16 * 1024 * 1024 },
     (err, stdout, stderr) => res({ stdout: stdout || '', stderr: stderr || '', code: err ? (typeof err.code === 'number' ? err.code : 1) : 0 })));
 }
-function lines(p, src, gen) {
+function lines(p, src, gen, onLine) {
   let buf = '';
   p.stdout.setEncoding('utf8'); p.stderr.setEncoding('utf8');
-  p.stdout.on('data', c => { buf += c; let i; while ((i = buf.indexOf('\n')) >= 0) { const l = buf.slice(0, i).trim(); buf = buf.slice(i + 1); if (l) emit(src, 'line', l, gen); } });
+  p.stdout.on('data', c => { buf += c; let i; while ((i = buf.indexOf('\n')) >= 0) { const l = buf.slice(0, i).trim(); buf = buf.slice(i + 1); if (l) emit(src, 'line', onLine ? onLine(l) : l, gen); } });
   p.stderr.on('data', c => emit(src, 'stderr', c, gen));
   p.on('error', e => emit(src, 'error', e.message, gen));
 }
@@ -249,7 +249,14 @@ handle('watcher.start', (o = {}) => {
   const p = cp.spawn('powershell', [...PS, '-File', script('hold.ps1'), '-Keys', keys.join(','), '-Out', data('hold.wav'),
     '-Flag', data('state.flag'), '-Mic', mic, '-Lock', o.lock === false ? '0' : '1'], { windowsHide: true });
   const gen = ++wGen;
-  watcher = p; lines(p, 'watcher', gen);
+  // Each saved recording gets its own file, so one still waiting in the queue is never overwritten.
+  let slot = 0;
+  const onLine = l => {
+    if (l !== 'SAVED') return l;
+    const s = 'hold-' + (slot++ % 4);
+    try { fs.renameSync(data('hold.wav'), data(s + '.wav')); return 'SAVED ' + s; } catch { return 'SAVED hold'; }
+  };
+  watcher = p; lines(p, 'watcher', gen, onLine);
   p.on('exit', c => { if (watcher === p) { watcher = null; emit('watcher', 'exit', c, gen); } });
   return gen;
 });
@@ -301,8 +308,7 @@ handle('recorder.stop', async () => {
 // Command Mode: copy the current selection in the active app.
 handle('selection.grab', async () => {
   let r;
-  if (isWin) r = await runFile('powershell', [...PS, '-STA', '-Command',
-    "Set-Clipboard -Value ' ';Add-Type -AssemblyName System.Windows.Forms;[System.Windows.Forms.SendKeys]::SendWait('^c');Start-Sleep -Milliseconds 180;Get-Clipboard -Raw"], 8000);
+  if (isWin) r = await runFile('powershell', [...PS, '-STA', '-File', script('grab.ps1')], 8000);
   else if (process.platform === 'darwin') r = await run(`printf ' ' | pbcopy; osascript -e 'tell application "System Events" to keystroke "c" using command down'; sleep 0.2; pbpaste`, 8000);
   else r = await run('xdotool key ctrl+c; sleep 0.2; xclip -o -selection clipboard', 8000);
   return r.stdout.trim();
