@@ -48,6 +48,7 @@ test('language and hint are sanitized', () => {
   assert.strictEqual(G.lang('fr" -F "x'), '');
   assert.strictEqual(G.hint('Claude Code, n8n" & calc'), 'Claude Code, n8n  calc');
   assert.strictEqual(G.hint({}), '');
+  assert.strictEqual(G.hint('déploiement, œuvre, l\'API, Ñandú'), 'déploiement, œuvre, l\'API, Ñandú');
 });
 
 test('groq key format', () => {
