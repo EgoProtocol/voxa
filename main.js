@@ -93,16 +93,24 @@ const readOr = (file, fallback) => { try { return fs.readFileSync(file, 'utf8');
 
 // Groq key: encrypted with the OS keychain (DPAPI on Windows) when available.
 const KEY_FILE = data('groq-key.bin');
-function saveKey(key) {
+// A locked or missing keyring must never hang the app: give up after 3 s.
+const within = (p, ms, fallback) => Promise.race([p, new Promise(r => setTimeout(() => r(fallback), ms))]);
+const canEncrypt = () => within(safeStorage.isAsyncEncryptionAvailable(), 3000, false).catch(() => false);
+async function saveKey(key) {
   if (!key) { try { fs.rmSync(KEY_FILE, { force: true }); } catch {} return; }
-  const enc = safeStorage.isEncryptionAvailable();
+  const enc = await canEncrypt();
   if (!enc) log('warning: OS encryption unavailable, the Groq key is stored unencrypted');
-  writeAtomic(KEY_FILE, JSON.stringify({ v: 1, enc, key: enc ? safeStorage.encryptString(key).toString('base64') : key }));
+  const stored = enc ? (await safeStorage.encryptStringAsync(key)).toString('base64') : key;
+  writeAtomic(KEY_FILE, JSON.stringify({ v: 1, enc, key: stored }));
 }
-function loadKey() {
+async function loadKey() {
   try {
     const o = JSON.parse(fs.readFileSync(KEY_FILE, 'utf8'));
-    return o.enc ? safeStorage.decryptString(Buffer.from(o.key, 'base64')) : o.key;
+    if (!o.enc) return o.key;
+    const r = await within(safeStorage.decryptStringAsync(Buffer.from(o.key, 'base64')), 3000, null);
+    if (!r) return '';
+    if (r.shouldReEncrypt) saveKey(r.result).catch(() => {});
+    return r.result;
   } catch { return ''; }
 }
 
@@ -126,10 +134,10 @@ async function approveLocalCmd(cmd) {
 }
 
 // One-time migration: older versions kept the key and the command in voxa-data.json.
-function migrate(o) {
+async function migrate(o) {
   const c = o && o.cfg; if (!c) return false;
   let changed = false;
-  if (typeof c.groqKey === 'string') { if (c.groqKey && !fs.existsSync(KEY_FILE)) saveKey(c.groqKey.trim()); delete c.groqKey; changed = true; }
+  if (typeof c.groqKey === 'string') { if (c.groqKey && !fs.existsSync(KEY_FILE)) await saveKey(c.groqKey.trim()); delete c.groqKey; changed = true; }
   if (typeof c.localCmd === 'string') {
     if (!fs.existsSync(CMD_FILE) && c.localCmd && c.localCmd !== DEFAULT_LOCAL_CMD) setLocalCmd(c.localCmd, false);
     delete c.localCmd; changed = true;
@@ -138,22 +146,22 @@ function migrate(o) {
 }
 
 handle('info', () => ({ platform: process.platform, dataDir: DATA.replace(/\\/g, '/') }));
-handle('store.load', () => {
+handle('store.load', async () => {
   const j = readOr(data('voxa-data.json'), null); if (!j) return null;
-  try { const o = JSON.parse(j); if (migrate(o)) writeAtomic(data('voxa-data.json'), JSON.stringify(o)); return JSON.stringify(o); }
+  try { const o = JSON.parse(j); if (await migrate(o)) writeAtomic(data('voxa-data.json'), JSON.stringify(o)); return JSON.stringify(o); }
   catch { return null; }
 });
-handle('store.save', json => {
+handle('store.save', async json => {
   const o = G.parseStore(json);   // throws on bad input
-  migrate(o);
+  await migrate(o);
   writeAtomic(data('voxa-data.json'), JSON.stringify(o));
   return true;
 });
-handle('secret.status', () => ({ set: !!loadKey(), encrypted: safeStorage.isEncryptionAvailable() }));
-handle('secret.set', key => {
+handle('secret.status', async () => ({ set: !!(await loadKey()), encrypted: await canEncrypt() }));
+handle('secret.set', async key => {
   key = String(key || '').trim();
   if (key && !G.isGroqKey(key)) throw new Error('That does not look like a Groq key.');
-  saveKey(key); return { set: !!key };
+  await saveKey(key); return { set: !!key };
 });
 handle('localCmd.get', () => localCmd());
 handle('localCmd.set', async cmd => {
@@ -189,7 +197,7 @@ handle('transcribe', async (o = {}) => {
     if (r.code !== 0 && !r.stdout.trim()) throw new Error((r.stderr || 'Local command failed').slice(0, 200));
     return r.stdout.replace(/\[[\d:.\s\->]+\]/g, '').replace(/\s+/g, ' ').trim();
   }
-  const key = loadKey(); if (!key) throw new Error('Add a Groq key in Settings.');
+  const key = await loadKey(); if (!key) throw new Error('Add a Groq key in Settings.');
   const fd = new FormData();
   fd.append('model', 'whisper-large-v3-turbo');
   fd.append('response_format', 'text');
@@ -201,7 +209,7 @@ handle('transcribe', async (o = {}) => {
   return (await r.text()).trim();
 });
 handle('chat', async (o = {}) => {
-  const key = loadKey(); if (!key) return null;
+  const key = await loadKey(); if (!key) return null;
   const model = o.big ? 'openai/gpt-oss-120b' : 'openai/gpt-oss-20b';
   const r = await fetch(GROQ + '/chat/completions', {
     method: 'POST', signal: AbortSignal.timeout(25000),
