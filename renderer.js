@@ -71,6 +71,11 @@ function bindSettings(){const c=st.cfg;
  $('#localCmd').onchange=async()=>{if(!D)return toast('Needs the desktop app.');try{const r=await D.localCmd.set($('#localCmd').value);if(r.cmd!==$('#localCmd').value.trim())toast('Command not changed.');c.localCmd=r.cmd}catch(e){toast(e.message)}$('#localCmd').value=c.localCmd;status()};
  $('#customTxt').onchange=()=>{c.custom=$('#customTxt').value;save()};
  for(const k of ['autoPaste','aiClean','notify'])$('#'+k).onchange=()=>{c[k]=$('#'+k).checked;save()};$('#hands').onchange=()=>{c.hands=$('#hands').checked;save();startWatcher()}
+ // Start with Windows: the OS setting is the source of truth, not the saved config.
+ const as=$('#autostart');
+ if(D)D.autostart.get().then(a=>{as.checked=a.enabled;as.disabled=!a.available;as.parentElement.title=a.available?'':'Available in the installed app (not with npm start).'}).catch(()=>{});
+ else as.disabled=true;
+ as.onchange=async()=>{try{as.checked=(await D.autostart.set(as.checked)).enabled}catch(e){as.checked=!as.checked;toast(e.message)}};
  $('#micSel').onchange=()=>{c.mic=$('#micSel').value;save();startWatcher()};$('#micRef').onclick=()=>startWatcher();renderMics()}
 
 function bindKey(){const k=$('#groqKey');k.value='';k.placeholder=keyOk?'Saved. Paste a new key to replace it.':'gsk_…'}

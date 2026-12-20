@@ -26,6 +26,7 @@ contextBridge.exposeInMainWorld('voxa', {
   recorder: { start: () => call('recorder.start'), stop: () => call('recorder.stop') },
   grabSelection: () => call('selection.grab'),
   paste: text => call('paste', text),
+  autostart: { get: () => call('autostart.get'), set: on => call('autostart.set', on) },
   openDataDir: () => call('openDataDir'),
   showWindow: () => call('win.show'),
   onEvent: f => { listeners.add(f); return () => listeners.delete(f); }

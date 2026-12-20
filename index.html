@@ -224,6 +224,7 @@ code{font-size:13px;background:var(--plane);padding:2px 6px;border-radius:6px;ov
     <label class="f">Talk key<small>Click the box, then press and hold the key you want (or a combo like Ctrl + Alt) and let go. Hold it to talk, release to paste at your cursor. A normal key like [ or F9 won't type while Voxa is running.</small><button type="button" id="keyCap" style="text-align:left"></button></label>
     <label class="f">Microphone<small>Which mic Voxa listens to when you hold the key. Plugged one in? Press Refresh microphones below.</small><select id="micSel"><option value="">System default</option></select></label>
     <div>
+      <label class="tog"><input type="checkbox" id="autostart">Start Voxa with Windows, in the tray and ready to dictate</label>
       <label class="tog"><input type="checkbox" id="hands">Hands-free: double-tap the talk key to lock recording on, tap once to stop</label>
       <label class="tog"><input type="checkbox" id="autoPaste">Paste into the active app</label>
       <label class="tog"><input type="checkbox" id="aiClean">AI clean-up with Claude</label>

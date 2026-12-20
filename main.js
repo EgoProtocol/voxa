@@ -16,6 +16,8 @@ app.enableSandbox();
 if (!app.requestSingleInstanceLock()) { app.quit(); return; }
 
 let win, tray, quitting = false;
+// Started by Windows at login: stay in the tray, ready to dictate, no window.
+const startHidden = process.argv.includes('--hidden');
 const DATA = path.join(os.homedir(), '.voxa');
 const APP_URL = pathToFileURL(path.join(__dirname, 'index.html')).href;
 const DEFAULT_LOCAL_CMD = 'whisper-cli -m "%USERPROFILE%\\whisper\\ggml-base.en.bin" -f "{file}" -nt -np';
@@ -53,14 +55,20 @@ app.whenReady().then(() => {
     (perm === 'media' && (!d || !d.mediaType || d.mediaType === 'audio')) || perm === 'clipboard-sanitized-write');
 
   win = new BrowserWindow({
-    width: 1040, height: 720, minWidth: 380, minHeight: 560, title: 'Voxa', autoHideMenuBar: true,
+    show: !startHidden, width: 1040, height: 720, minWidth: 380, minHeight: 560, title: 'Voxa', autoHideMenuBar: true,
     icon: path.join(__dirname, 'tray.png'),
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
-      contextIsolation: true, sandbox: true, nodeIntegration: false, webviewTag: false, spellcheck: false
+      contextIsolation: true, sandbox: true, nodeIntegration: false, webviewTag: false, spellcheck: false,
+      // The window does the dictation work even when hidden in the tray: don't slow its timers down.
+      backgroundThrottling: false
     }
   });
   win.setMenu(null);
+  // First launch of the installed app: start with Windows by default (can be turned off in Settings).
+  if (autostartAvailable() && !fs.existsSync(data('autostart-init'))) {
+    try { setAutostart(true); writeAtomic(data('autostart-init'), '1', 0o644); } catch (e) { log('could not enable start with Windows: ' + e.message); }
+  }
   win.loadFile(path.join(__dirname, 'index.html'));
   win.on('close', e => { if (!quitting) { e.preventDefault(); win.hide(); } });
   tray = new Tray(nativeImage.createFromPath(path.join(__dirname, 'tray.png')));
@@ -170,6 +178,23 @@ handle('localCmd.set', async cmd => {
   const ok = await approveLocalCmd(cmd);
   if (ok) setLocalCmd(cmd, true);
   return ok ? { cmd, approved: true } : cur;
+});
+/* ---------- start with Windows ---------- */
+// Only for the installed app: with `npm start` the registered program would be the dev Electron binary.
+const LOGIN = { args: ['--hidden'], name: 'Voxa' };
+function autostartAvailable() { return app.isPackaged && process.platform === 'win32'; }
+function setAutostart(on) { app.setLoginItemSettings({ openAtLogin: !!on, ...LOGIN }); }
+function autostartState() {
+  if (!autostartAvailable()) return { available: false, enabled: false };
+  const s = app.getLoginItemSettings(LOGIN);
+  // executableWillLaunchAtLogin is false when the user disabled Voxa in Task Manager > Startup apps.
+  return { available: true, enabled: !!(s.openAtLogin && s.executableWillLaunchAtLogin) };
+}
+handle('autostart.get', () => autostartState());
+handle('autostart.set', on => {
+  if (typeof on !== 'boolean') throw new Error('Invalid value');
+  if (!autostartAvailable()) throw new Error('Available in the installed app only.');
+  setAutostart(on); return autostartState();
 });
 handle('openDataDir', async () => { const r = await shell.openPath(DATA); if (r) throw new Error(r); return true; });
 handle('win.show', () => { show(); return true; });

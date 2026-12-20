@@ -13,7 +13,7 @@
     "asarUnpack": ["scripts/**"],
     "directories": { "buildResources": "build", "output": "dist" },
     "win": { "target": "nsis", "icon": "build/icon.ico", "signAndEditExecutable": false },
-    "nsis": { "oneClick": true, "perMachine": false, "runAfterFinish": true, "createDesktopShortcut": true, "createStartMenuShortcut": true }
+    "nsis": { "include": "build/installer.nsh", "oneClick": true, "perMachine": false, "runAfterFinish": true, "createDesktopShortcut": true, "createStartMenuShortcut": true }
   },
   "devDependencies": { "electron": "^45.8.2", "electron-builder": "^25.1.8" }
 }
