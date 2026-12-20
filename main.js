@@ -344,7 +344,9 @@ handle('selection.grab', async (o = {}) => {
   let r;
   if (o.all === true) {   // template mode: the whole content of the active window, and which window it is
     if (!isWin) throw new Error('Template mode is Windows only for now.');
-    r = await runFile('powershell', [...PS, '-STA', '-File', script('grab.ps1'), '-All'], 8000);
+    const want = o.hwnd ? G.hwnd(o.hwnd) : null;   // window the talk key was pressed in
+    r = await runFile('powershell', [...PS, '-STA', '-File', script('grab.ps1'), '-All', ...(want ? ['-Hwnd', want] : [])], 8000);
+    if (r.stdout.startsWith('CHANGED')) return { text: '', hwnd: '', changed: true };
     const m = /^HWND:(\d+)\r?\n/.exec(r.stdout);
     return m ? { text: r.stdout.slice(m[0].length).trim(), hwnd: m[1] } : { text: '', hwnd: '' };
   }

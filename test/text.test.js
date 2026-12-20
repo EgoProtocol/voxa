@@ -118,3 +118,26 @@ test('template reply parsing and safety net', () => {
   const p = T.templatePrompt(NOTE, 'nom Julie');
   assert.ok(p.includes(NOTE) && p.includes('nom Julie') && p.includes('<<<NOTE'));
 });
+
+test('template: changing values that are already filled is accepted', () => {
+  const before = '# Fiche\nNom : Julie\nPrénom : Morane\nEntreprise :';
+  assert.ok(T.filledLooksSafe(before, '# Fiche\nNom : Dupont\nPrénom : Moretti\nEntreprise :'));
+  // a long value replaced by a short one
+  const long = 'Nom : Julie\nEntreprise : International Business Machines Corporation\nVille : Cotonou';
+  assert.ok(T.filledLooksSafe(long, 'Nom : Julie\nEntreprise : IBM\nVille : Cotonou'));
+  assert.ok(T.templatePrompt(before, 'nom Dupont').includes('the new value replaces it'));
+});
+
+test('template: a half-filled note only gets its empty field filled', () => {
+  const half = 'Nom : Julie\nPrénom : Morane\nEntreprise :';
+  assert.ok(T.filledLooksSafe(half, 'Nom : Julie\nPrénom : Morane\nEntreprise : Voxa AI'));
+});
+
+test('template: a reply that drops or renames lines is still refused', () => {
+  const note = '---\nentreprise: \n---\n# Fiche\nNom :\nPrénom :\nTéléphone :\nEmail :\nNotes : [[Crave]]';
+  assert.ok(!T.filledLooksSafe(note, '# Fiche\nNom : Julie\nPrénom : Morane'), 'dropped lines');
+  assert.ok(!T.filledLooksSafe(note, 'Name: Julie\nFirst name: Morane\nPhone:\nE-mail:\nNotes:\nCompany:\nTitle\nX\nY'), 'renamed labels');
+  assert.ok(T.filledLooksSafe(note, note.replace('Nom :', 'Nom : Julie').replace('entreprise: ', 'entreprise: Crave')));
+  // "Nom" must not be satisfied by "Prénom"
+  assert.ok(!T.filledLooksSafe('Nom :\nPrénom :\nA :\nB :\nC :\nD :\nE :', 'Prénom : Morane\nA :\nB :\nC :\nD :\nE :'));
+});

@@ -87,6 +87,8 @@ public static class KH {
   });
   restoring.IsBackground=true; restoring.Start();
  }
+ // Window in front when the talk key goes down: the one the user is dictating into.
+ public static long Fg(){ return GetForegroundWindow().ToInt64(); }
  public static void ReadStdin(){
   Thread r=new Thread(delegate(){
    string l;
@@ -141,7 +143,7 @@ while($true){
  $now=[Environment]::TickCount
  if($a -and -not $prevA){
   if($locked){ $stopNext=$true }
-  else { $on=$true; [void][M.W]::mciSendString('record h',$null,0,$z); SetFlag 'rec'; Write-Output 'DOWN'; $t0=$now }
+  else { $on=$true; [void][M.W]::mciSendString('record h',$null,0,$z); SetFlag 'rec'; Write-Output ('DOWN ' + [KH]::Fg()); $t0=$now }
  } elseif(-not $a -and $prevA){
   if($locked){ if($stopNext){ Fin } }
   elseif($on){

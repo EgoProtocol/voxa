@@ -133,7 +133,7 @@ $('#keyCap').onclick=()=>{watcher=null;wReady=false;D&&D.watcher.stop().catch(()
   down.add(e.code);b.textContent=[...down].map(keyName).join(' + ');if(!isModCode(e.code))setTimeout(()=>end(true),120)};
  const onU=e=>{e.preventDefault();e.stopPropagation();if(down.size&&[...down].every(isModCode))end(true)};
  addEventListener('keydown',onD,true);addEventListener('keyup',onU,true)};
-let watcher=null,wReady=false,wErr='';const holdQ=[];let holdBusy=false,keyHeld=false,contNext=false,lastOut='';
+let watcher=null,wReady=false,wErr='';const holdQ=[];let holdBusy=false,keyHeld=false,contNext=false,lastOut='',recHwnd='';
 async function startWatcher(){if(!full||!isWin())return;watcher=null;wReady=false;micsTmp=[];wErr='';
  const vks=st.cfg.holdKeys.map(vkOf).filter(Boolean);if(!vks.length){D.watcher.stop().catch(()=>{});return}
  try{watcher=await D.watcher.start({keys:vks,mic:st.cfg.mic||'',lock:st.cfg.hands!==false})||null}catch(e){log('cannot start key watcher: '+e.message);return}
@@ -153,16 +153,16 @@ function onHold(l){if(l.startsWith('mic|')){micsTmp.push(l.split('|').slice(2).j
  if(l==='ready'){mics=micsTmp;renderMics();wReady=true;status();log('key watcher ready, '+mics.length+' microphones');return}
  if(l==='pasted'||l.startsWith('pasteerr')){if(pendingPaste){pendingPaste(l);pendingPaste=null}return}
  if(l.startsWith('warn')){log(l);return}if(l==='hookfail'){log('keyboard hook failed: the key will still type');return}
- if(l==='DOWN'){log('key down');keyHeld=true;contNext=holdBusy;if(phase==='idle'){phase='rec';t0=performance.now();ui()}else log('recording while the previous dictation is processed: it will follow it');return}
- if(l.startsWith('SAVED')){log('key released');keyHeld=false;holdQ.push({src:l.split(' ')[1]||'hold',cont:contNext});contNext=false;drainHold()}}
+ if(l==='DOWN'||l.startsWith('DOWN ')){log('key down');keyHeld=true;recHwnd=l.split(' ')[1]||'';contNext=holdBusy;if(phase==='idle'){phase='rec';t0=performance.now();ui()}else log('recording while the previous dictation is processed: it will follow it');return}
+ if(l.startsWith('SAVED')){log('key released');keyHeld=false;holdQ.push({src:l.split(' ')[1]||'hold',cont:contNext,hwnd:recHwnd});contNext=false;drainHold()}}
 async function drainHold(){if(holdBusy)return;holdBusy=true;
- try{while(holdQ.length){const j=holdQ.shift();await holdProcess(j.src,j.cont);if(keyHeld&&phase==='idle'){phase='rec';ui()}}}finally{holdBusy=false}}
-async function holdProcess(src,cont){phase='busy';ui();const t1=performance.now();
+ try{while(holdQ.length){const j=holdQ.shift();await holdProcess(j.src,j.cont,j.hwnd);if(keyHeld&&phase==='idle'){phase='rec';ui()}}}finally{holdBusy=false}}
+async function holdProcess(src,cont,hwnd){phase='busy';ui();const t1=performance.now();
  try{const secs=await D.audioSecs(src);log('recorded '+secs.toFixed(1)+'s');
   if(secs<.4){phase='idle';ui();return}
   const raw=await transcribe({source:src,secs});log('heard in '+Math.round(performance.now()-t1)+' ms: '+raw);
   if(!raw){phase='idle';ui();toast('Heard nothing. Check your microphone.');return}
-  await finish(raw,secs,t1,cont)}
+  await finish(raw,secs,t1,cont,hwnd)}
  catch(e){console.error(e);phase='idle';ui();toast('Something went wrong: '+(e.message||e))}}
 async function nativeMic(){await D.recorder.start();
  return {stop:async()=>{const r=await D.recorder.stop();return {source:'native',secs:r.secs}}}}
@@ -211,7 +211,7 @@ async function groqChat(prompt,big,long){const c=st.cfg,model=big?'big':'small';
 async function ai(prompt,big,long){try{const t=await groqChat(prompt,big,long);if(t)return t}catch(e){log('fast cleanup failed: '+e.message)}
  if(!sample)return null;try{const r=await sample(prompt,{modelTier:'quick'});return r.text.trim()}catch(e){if(e?.code==='not_granted')sample=null;console.warn(e);return null}}
 async function grabSelection(){if(!full)return '';try{return await D.grabSelection()}catch{return ''}}
-async function grabNote(){if(!full)return null;try{const r=await D.grabSelection({all:true});return r&&r.text&&r.hwnd?r:null}catch(e){log('template: '+e.message);return null}}
+async function grabNote(hwnd){if(!full)return null;try{const r=await D.grabSelection({all:true,hwnd:hwnd||undefined});return r&&(r.changed||(r.text&&r.hwnd))?r:null}catch(e){log('template: '+e.message);return null}}
 // Windows notification: the window is usually hidden in the tray, so toasts alone would go unseen.
 function notify(m){toast(m);if(full&&D.notify)D.notify(m).catch(()=>{})}
 const SMART='Also: if the speaker corrects themselves ("actually", "I mean", "no wait", "scratch that"), keep only the corrected version. If they list things with number or sequence words ("one … two …", "first … second …"), format them as a numbered list with one item per line. Keep the tokens [[NL]], [[NP]] and [[S0]], [[S1]]... exactly as written.';
@@ -221,9 +221,9 @@ function voiceCmds(s){let enter=false;
  s=s.replace(/[\s,.]*\bnew\s+paragraph\b[\s,.]*/gi,' [[NP]] ').replace(/[\s,.]*\b(new\s+line|next\s+line)\b[\s,.]*/gi,' [[NL]] ');
  return {s:s.trim(),enter}}
 function fixTokens(s){return s.replace(/\s*\[\[NP\]\]\s*/g,'\n\n').replace(/\s*\[\[NL\]\]\s*/g,'\n').replace(/(\n)([a-z])/g,(m,a,b)=>a+b.toUpperCase()).trim()}
-async function finish(raw,secs,t1,cont){const c=st.cfg;let out;const tf=performance.now();let enter=false,trail='';
+async function finish(raw,secs,t1,cont,hwnd){const c=st.cfg;let out;const tf=performance.now();let enter=false,trail='';
  const wk=new RegExp('^\\s*(hey|ok|okay)[,]?\\s+'+c.wake.replace(/[^\w]/g,'')+'[,.!]?\\s*','i');
- if(!wk.test(raw)&&await templateStep(raw,secs)){phase='idle';ui();return}
+ if(!wk.test(raw)&&await templateStep(raw,secs,hwnd)){phase='idle';ui();return}
  if(wk.test(raw)){const ins=raw.replace(wk,'');setState('Thinking…');const sel=await grabSelection();
   out=await ai(sel?`You are a writing assistant inside a dictation app. Apply this spoken instruction to the selected text and return ONLY the rewritten text, nothing else.\nInstruction: ${ins}\nSelected text:\n"""${sel}"""`:`You are a writing assistant inside a dictation app. Do what this spoken instruction asks and return ONLY the text to insert at the cursor, nothing else (no preamble, no quotes).\nInstruction: ${ins}`,true);
   if(out==null){phase='idle';ui();toast(c.engine==='groq'?'Command Mode could not reach Groq. Check your key and try again.':'Command Mode needs the Groq engine. Pick it in Settings.');return}}
@@ -244,17 +244,21 @@ async function finish(raw,secs,t1,cont){const c=st.cfg;let out;const tf=performa
    Values can follow the phrase directly. "fin du template", a fully filled note, or 10 min idle turns it off. */
 const TPL_IDLE=10*60000;let tpl=null;
 const tplOn=()=>!!tpl&&Date.now()<tpl.until;
-async function templateStep(raw,secs){const c=st.cfg;
+async function templateStep(raw,secs,hwnd){const c=st.cfg;
  if(tpl&&!tplOn())tpl=null;
  if(tplOn()&&T.matchTemplateEnd(raw)){tpl=null;notify('Template mode off.');return true}
  const start=T.matchTemplateStart(raw,c.tplPhrase);let answers;
- if(start!==null){tpl={until:Date.now()+TPL_IDLE};answers=start;
+ if(start!==null){tpl={until:Date.now()+TPL_IDLE,hwnd:hwnd||''};answers=start;
   if(!answers){notify('Template mode on. Dictate the values, then say "fin du template".');return true}}
- else if(tplOn())answers=raw;
+ else if(tplOn()){
+  // The mode belongs to the window it was turned on in. Dictating elsewhere is normal dictation.
+  if(tpl.hwnd&&hwnd&&hwnd!==tpl.hwnd)return false;
+  answers=raw}
  else return false;
  tpl.until=Date.now()+TPL_IDLE;
  if(c.engine!=='groq'||!keyOk){tpl=null;notify('Template mode needs the Groq engine and a key.');return true}
- setState('Reading the template…');const note=await grabNote();
+ setState('Reading the template…');const note=await grabNote(hwnd);
+ if(note&&note.changed){notify('Template not filled: you switched windows while speaking. Nothing was read or changed.');return true}
  if(!note){notify('Template not filled: could not read the note. Click inside the note and try again.');return true}
  setState('Filling the template…');
  const reply=await ai(T.templatePrompt(note.text,applyDict(answers)),true,true);
