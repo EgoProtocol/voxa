@@ -20,12 +20,13 @@ contextBridge.exposeInMainWorld('voxa', {
   chat: opts => call('chat', opts),
   watcher: {
     start: opts => call('watcher.start', opts), stop: () => call('watcher.stop'),
-    paste: text => call('watcher.paste', text), enter: () => call('watcher.enter')
+    paste: (text, opts) => call('watcher.paste', text, opts), enter: () => call('watcher.enter')
   },
   overlay: { start: () => call('overlay.start'), state: s => call('overlay.state', s) },
   recorder: { start: () => call('recorder.start'), stop: () => call('recorder.stop') },
-  grabSelection: () => call('selection.grab'),
-  paste: text => call('paste', text),
+  grabSelection: opts => call('selection.grab', opts),
+  paste: (text, opts) => call('paste', text, opts),
+  notify: text => call('notify', text),
   autostart: { get: () => call('autostart.get'), set: on => call('autostart.set', on) },
   openDataDir: () => call('openDataDir'),
   showWindow: () => call('win.show'),

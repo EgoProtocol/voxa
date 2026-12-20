@@ -79,3 +79,42 @@ test('a recording made during processing continues the previous text', () => {
   assert.strictEqual(T.joinContinuation('Line\n', 'Next.'), 'Next.');
   assert.strictEqual(T.joinContinuation('', 'Alone.'), 'Alone.');
 });
+
+/* ---------- template mode ---------- */
+test('template trigger: phrase variants, accents, small transcription errors', () => {
+  const m = r => T.matchTemplateStart(r, 'ceci est un template');
+  assert.strictEqual(m('Ceci est un template.'), '');
+  assert.strictEqual(m("C'est un template, nom Julie, prénom Morane."), 'nom Julie, prénom Morane.');
+  assert.strictEqual(m('Ceci est une template'), '');
+  assert.strictEqual(m('Ceci est un modèle : prénom Élodie, société Crave'), 'prénom Élodie, société Crave');
+  assert.strictEqual(m('This is a template'), '');
+  assert.strictEqual(T.matchTemplateStart('Société template, nom Julie', 'société template'), 'nom Julie', 'a custom phrase is honoured');
+});
+
+test('template trigger: ordinary sentences do not trigger it', () => {
+  const m = r => T.matchTemplateStart(r, 'ceci est un template');
+  assert.strictEqual(m('Le template de la page est cassé'), null);
+  assert.strictEqual(m('Ceci est un test'), null);
+  assert.strictEqual(m('Société template'), null);
+  assert.strictEqual(m(''), null);
+});
+
+test('template end phrase must be the whole dictation', () => {
+  assert.ok(T.matchTemplateEnd('Fin du template.'));
+  assert.ok(T.matchTemplateEnd('Template terminé'));
+  assert.ok(!T.matchTemplateEnd("Fin du template de la page d'accueil"));
+  assert.ok(!T.matchTemplateEnd('Nom Julie'));
+});
+
+const NOTE = '---\ntags: [contact]\nentreprise: \n---\n# Fiche contact\nNom :\nPrénom :\nTéléphone :\nNotes : [[Crave]]';
+test('template reply parsing and safety net', () => {
+  const filled = NOTE.replace('Nom :', 'Nom : Julie').replace('Prénom :', 'Prénom : Morane');
+  const r = T.parseTemplateReply('<<<NOTE\n' + filled + '\nNOTE>>>\nEMPTY: 2');
+  assert.deepStrictEqual(r, { note: filled, empty: 2 });
+  assert.ok(T.filledLooksSafe(NOTE, r.note));
+  assert.strictEqual(T.parseTemplateReply('Sure! Here is the note: Nom : Julie'), null);
+  assert.ok(!T.filledLooksSafe(NOTE, 'Nom : Julie\nPrénom : Morane'), 'a reply that drops most of the note is refused');
+  assert.ok(!T.filledLooksSafe(NOTE, ''));
+  const p = T.templatePrompt(NOTE, 'nom Julie');
+  assert.ok(p.includes(NOTE) && p.includes('nom Julie') && p.includes('<<<NOTE'));
+});

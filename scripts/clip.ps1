@@ -1,6 +1,6 @@
 # Clipboard helpers shared by paste.ps1 and grab.ps1 (dot-sourced). Needs an STA thread (-STA).
 Add-Type -AssemblyName System.Windows.Forms
-Add-Type -MemberDefinition '[DllImport("user32.dll")] public static extern uint GetClipboardSequenceNumber();' -Name Clip -Namespace VoxaClip
+Add-Type -MemberDefinition '[DllImport("user32.dll")] public static extern uint GetClipboardSequenceNumber(); [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();' -Name Clip -Namespace VoxaClip
 
 # Copy of whatever the user had on the clipboard, so it can be put back afterwards.
 function Get-ClipSnapshot {

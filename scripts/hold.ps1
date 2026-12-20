@@ -43,6 +43,7 @@ public static class KH {
   t.IsBackground=true; t.Start();
  }
  [DllImport("user32.dll")] static extern uint GetClipboardSequenceNumber();
+ [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
  // Runs a clipboard action on an STA thread, retrying while another app holds the clipboard.
  static void OnSta(ThreadStart a){
   Exception err=null;
@@ -93,6 +94,18 @@ public static class KH {
     if(l=="K:enter"){ try{ UIntPtr mk=new UIntPtr(0x564F5841u); keybd_event(0x0D,0,0,mk); keybd_event(0x0D,0,2,mk); Console.WriteLine("entered"); }catch(Exception){} }
     if(l.StartsWith("P:")){
      try{ PasteFile(l.Substring(2)); Console.WriteLine("pasted"); }
+     catch(Exception e){ Console.WriteLine("pasteerr "+e.Message.Replace((char)13,' ').Replace((char)10,' ')); }
+    }
+    // PA:<window>|<file> replaces the whole content of that window (template mode), only if it's still in front.
+    if(l.StartsWith("PA:")){
+     try{
+      string rest=l.Substring(3); int bar=rest.IndexOf('|');
+      long want=long.Parse(rest.Substring(0,bar));
+      if(GetForegroundWindow().ToInt64()!=want){ Console.WriteLine("pasteerr window changed"); continue; }
+      UIntPtr mk=new UIntPtr(0x564F5841u); keybd_event(0x11,0,0,mk); keybd_event(0x41,0,0,mk); keybd_event(0x41,0,2,mk); keybd_event(0x11,0,2,mk);
+      Thread.Sleep(40);
+      PasteFile(rest.Substring(bar+1)); Console.WriteLine("pasted");
+     }
      catch(Exception e){ Console.WriteLine("pasteerr "+e.Message.Replace((char)13,' ').Replace((char)10,' ')); }
     }
    }

@@ -7,12 +7,14 @@
 // files. Everything that runs code, touches the Groq key or writes to disk lives
 // here, and the PowerShell scripts ship with the app instead of being written to
 // disk by the window at runtime.
-const { app, BrowserWindow, Tray, Menu, ipcMain, shell, nativeImage, dialog, safeStorage, session } = require('electron');
+const { app, BrowserWindow, Tray, Menu, ipcMain, shell, nativeImage, dialog, safeStorage, session, Notification } = require('electron');
 const path = require('path'), fs = require('fs'), os = require('os'), cp = require('child_process');
 const { pathToFileURL } = require('url');
 const G = require('./lib/guards');
 
 app.enableSandbox();
+// Needed on Windows for notifications to show with npm start too (the installer sets the same id).
+if (process.platform === 'win32') app.setAppUserModelId('app.voxa.dictation');
 if (!app.requestSingleInstanceLock()) { app.quit(); return; }
 
 let win, tray, quitting = false;
@@ -196,6 +198,11 @@ handle('autostart.set', on => {
   if (!autostartAvailable()) throw new Error('Available in the installed app only.');
   setAutostart(on); return autostartState();
 });
+handle('notify', text => {
+  const body = G.text(text).slice(0, 240);
+  if (Notification.isSupported()) new Notification({ title: 'Voxa', body, silent: true }).show();
+  return true;
+});
 handle('openDataDir', async () => { const r = await shell.openPath(DATA); if (r) throw new Error(r); return true; });
 handle('win.show', () => { show(); return true; });
 
@@ -237,9 +244,9 @@ handle('chat', async (o = {}) => {
   const key = await loadKey(); if (!key) return null;
   const model = o.big ? 'openai/gpt-oss-120b' : 'openai/gpt-oss-20b';
   const r = await fetch(GROQ + '/chat/completions', {
-    method: 'POST', signal: AbortSignal.timeout(25000),
+    method: 'POST', signal: AbortSignal.timeout(o.long ? 60000 : 25000),
     headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ model, temperature: 0.2, reasoning_effort: 'low', max_completion_tokens: 2000, messages: [{ role: 'user', content: G.prompt(o.prompt) }] })
+    body: JSON.stringify({ model, temperature: 0.2, reasoning_effort: 'low', max_completion_tokens: o.long ? 8000 : 2000, messages: [{ role: 'user', content: G.prompt(o.prompt) }] })
   });
   if (!r.ok) throw new Error(await groqError(r));
   const j = await r.json();
@@ -286,9 +293,11 @@ handle('watcher.start', (o = {}) => {
   return gen;
 });
 handle('watcher.stop', () => { if (watcher) { const w = watcher; watcher = null; try { w.kill(); } catch {} } return true; });
-handle('watcher.paste', text => {
+handle('watcher.paste', (text, o = {}) => {
   if (!watcher || !watcher.stdin.writable) return false;
-  writeAtomic(data('out.txt'), G.text(text)); watcher.stdin.write('P:' + data('out.txt') + '\n'); return true;
+  const hwnd = o.all === true ? G.hwnd(o.hwnd) : null;
+  writeAtomic(data('out.txt'), G.text(text));
+  watcher.stdin.write((hwnd ? 'PA:' + hwnd + '|' : 'P:') + data('out.txt') + '\n'); return true;
 });
 handle('watcher.enter', () => { if (watcher && watcher.stdin.writable) watcher.stdin.write('K:enter\n'); return true; });
 
@@ -331,8 +340,14 @@ handle('recorder.stop', async () => {
 });
 
 // Command Mode: copy the current selection in the active app.
-handle('selection.grab', async () => {
+handle('selection.grab', async (o = {}) => {
   let r;
+  if (o.all === true) {   // template mode: the whole content of the active window, and which window it is
+    if (!isWin) throw new Error('Template mode is Windows only for now.');
+    r = await runFile('powershell', [...PS, '-STA', '-File', script('grab.ps1'), '-All'], 8000);
+    const m = /^HWND:(\d+)\r?\n/.exec(r.stdout);
+    return m ? { text: r.stdout.slice(m[0].length).trim(), hwnd: m[1] } : { text: '', hwnd: '' };
+  }
   if (isWin) r = await runFile('powershell', [...PS, '-STA', '-File', script('grab.ps1')], 8000);
   else if (process.platform === 'darwin') r = await run(`printf ' ' | pbcopy; osascript -e 'tell application "System Events" to keystroke "c" using command down'; sleep 0.2; pbpaste`, 8000);
   else r = await run('xdotool key ctrl+c; sleep 0.2; xclip -o -selection clipboard', 8000);
@@ -340,10 +355,12 @@ handle('selection.grab', async () => {
 });
 
 // Paste fallback (used when the key watcher isn't running).
-handle('paste', async text => {
+handle('paste', async (text, o = {}) => {
+  const hwnd = o.all === true ? G.hwnd(o.hwnd) : null;
+  if (hwnd && !isWin) throw new Error('Template mode is Windows only for now.');
   const f = data('out.txt'); writeAtomic(f, G.text(text));
   let r;
-  if (isWin) r = await runFile('powershell', [...PS, '-STA', '-File', script('paste.ps1'), '-F', f], 15000);
+  if (isWin) r = await runFile('powershell', [...PS, '-STA', '-File', script('paste.ps1'), '-F', f, ...(hwnd ? ['-All', '-Hwnd', hwnd] : [])], 15000);
   else if (process.platform === 'darwin') r = await runFile('sh', ['-c', 'pbcopy < "$1" && osascript -e \'tell application "System Events" to keystroke "v" using command down\'', 'sh', f], 10000);
   else r = await runFile('sh', ['-c', 'xclip -selection clipboard < "$1" && xdotool key ctrl+v', 'sh', f], 10000);
   if (r.code !== 0) throw new Error((r.stderr || 'paste failed (exit ' + r.code + ')').slice(0, 200));

@@ -12,7 +12,7 @@ const MODES=[
  {id:'raw',n:'Raw',d:'Exactly what the engine heard. No AI.',p:''}];
 const isWin=()=>plat==='win32';
 let D=null,sample=null,dict=null,plat='',dir='',full=false,engineOk=false,regKey='',keyOk=false;
-let st={cfg:{engine:'groq',localCmd:'whisper-cli -m "%USERPROFILE%\\whisper\\ggml-base.en.bin" -f "{file}" -nt -np',hotkey:'CmdOrCtrl+Shift+Space',holdKeys:['ControlLeft','AltLeft'],mic:'',mode:'clean',autoPaste:true,aiClean:true,notify:false,custom:'Write like a confident founder: short sentences, no fluff.',wake:'Voxa',lang:'auto',hands:true},hist:[],dict:[{from:'claude code',to:'Claude Code'},{from:'n eight n',to:'n8n'},{from:'go high level',to:'GoHighLevel'}],snips:[{trigger:'my booking link',text:'You can grab a time that works for you here: https://cal.com/your-link'}]};
+let st={cfg:{engine:'groq',localCmd:'whisper-cli -m "%USERPROFILE%\\whisper\\ggml-base.en.bin" -f "{file}" -nt -np',hotkey:'CmdOrCtrl+Shift+Space',holdKeys:['ControlLeft','AltLeft'],mic:'',mode:'clean',autoPaste:true,aiClean:true,notify:false,custom:'Write like a confident founder: short sentences, no fluff.',wake:'Voxa',lang:'auto',tplPhrase:'ceci est un template',hands:true},hist:[],dict:[{from:'claude code',to:'Claude Code'},{from:'n eight n',to:'n8n'},{from:'go high level',to:'GoHighLevel'}],snips:[{trigger:'my booking link',text:'You can grab a time that works for you here: https://cal.com/your-link'}]};
 let phase='idle',t0=0,rec=null,liveTxt='',finals='';
 
 /* ---------- storage ---------- */
@@ -64,7 +64,8 @@ $('#dictAdd').onsubmit=e=>{e.preventDefault();st.dict.unshift({from:$('#dFrom').
 $('#snipAdd').onsubmit=e=>{e.preventDefault();const tg=T.cleanTrigger($('#sTrig').value);if(!tg)return toast('A trigger needs at least 2 characters, with a letter or digit.');st.snips.unshift({trigger:tg,text:$('#sText').value});$('#sTrig').value=$('#sText').value='';save();renderRows()};
 function bindSettings(){const c=st.cfg;
  for(const k of ['engine','lang','wake'])$('#'+k).value=c[k];$('#localCmd').value=c.localCmd;bindKey();
- $('#customTxt').value=c.custom;$('#autoPaste').checked=c.autoPaste;$('#aiClean').checked=c.aiClean;$('#notify').checked=c.notify;$('#hands').checked=c.hands!==false;$('#wakeEx').textContent=c.wake;
+ $('#customTxt').value=c.custom;$('#tplPhrase').value=c.tplPhrase||'';$('#autoPaste').checked=c.autoPaste;$('#aiClean').checked=c.aiClean;$('#notify').checked=c.notify;$('#hands').checked=c.hands!==false;$('#wakeEx').textContent=c.wake;
+ $('#tplPhrase').onchange=()=>{const v=$('#tplPhrase').value.replace(/\s+/g,' ').trim();if(v.length<5){toast('The template phrase needs at least 5 characters.');$('#tplPhrase').value=c.tplPhrase;return}c.tplPhrase=v;save()};
  for(const k of ['engine','lang','wake'])$('#'+k).onchange=()=>{c[k]=$('#'+k).value.trim();save();$('#wakeEx').textContent=c.wake;status()};
  $('#groqKey').onchange=async()=>{const v=$('#groqKey').value.trim();if(!v)return;if(!D)return toast('Needs the desktop app.');
   try{await D.secret.set(v);keyOk=true;toast('Groq key saved.')}catch(e){toast(e.message)}bindKey();status()};
@@ -202,14 +203,17 @@ const basic=T.basic;
 // After errors (rate limit, network), pause the AI clean-up for a while instead of turning it off
 // until restart, and tell the user each time the basic clean-up is used instead.
 const backoff=T.makeBackoff();let aiPauseShown=0;
-async function groqChat(prompt,big){const c=st.cfg,model=big?'big':'small';
+async function groqChat(prompt,big,long){const c=st.cfg,model=big?'big':'small';
  if(c.engine!=='groq'||!full||!keyOk)return null;
  if(!backoff.ready(model)){const b=backoff.get(model);if(aiPauseShown!==b.until){aiPauseShown=b.until;toast('AI clean-up paused for '+Math.ceil((b.until-Date.now())/1000)+' s after errors ('+b.err+'). Using basic clean-up.')}return null}
- try{const t=await D.chat({big:!!big,prompt});backoff.ok(model);return t}
+ try{const t=await D.chat({big:!!big,prompt,long:!!long});backoff.ok(model);return t}
  catch(e){const b=backoff.fail(model,e.message);aiPauseShown=b.until;toast('AI clean-up failed: '+String(e.message).slice(0,140)+(b.until?' Pausing it for '+Math.round((b.until-Date.now())/1000)+' s.':' Using basic clean-up.'));throw e}}
-async function ai(prompt,big){try{const t=await groqChat(prompt,big);if(t)return t}catch(e){log('fast cleanup failed: '+e.message)}
+async function ai(prompt,big,long){try{const t=await groqChat(prompt,big,long);if(t)return t}catch(e){log('fast cleanup failed: '+e.message)}
  if(!sample)return null;try{const r=await sample(prompt,{modelTier:'quick'});return r.text.trim()}catch(e){if(e?.code==='not_granted')sample=null;console.warn(e);return null}}
 async function grabSelection(){if(!full)return '';try{return await D.grabSelection()}catch{return ''}}
+async function grabNote(){if(!full)return null;try{const r=await D.grabSelection({all:true});return r&&r.text&&r.hwnd?r:null}catch(e){log('template: '+e.message);return null}}
+// Windows notification: the window is usually hidden in the tray, so toasts alone would go unseen.
+function notify(m){toast(m);if(full&&D.notify)D.notify(m).catch(()=>{})}
 const SMART='Also: if the speaker corrects themselves ("actually", "I mean", "no wait", "scratch that"), keep only the corrected version. If they list things with number or sequence words ("one … two …", "first … second …"), format them as a numbered list with one item per line. Keep the tokens [[NL]], [[NP]] and [[S0]], [[S1]]... exactly as written.';
 const NEEDAI=/\b(actually|i mean|no wait|scratch that|rather)\b|\b(one|first)\b.*\b(two|second)\b/i;
 function voiceCmds(s){let enter=false;
@@ -219,6 +223,7 @@ function voiceCmds(s){let enter=false;
 function fixTokens(s){return s.replace(/\s*\[\[NP\]\]\s*/g,'\n\n').replace(/\s*\[\[NL\]\]\s*/g,'\n').replace(/(\n)([a-z])/g,(m,a,b)=>a+b.toUpperCase()).trim()}
 async function finish(raw,secs,t1,cont){const c=st.cfg;let out;const tf=performance.now();let enter=false,trail='';
  const wk=new RegExp('^\\s*(hey|ok|okay)[,]?\\s+'+c.wake.replace(/[^\w]/g,'')+'[,.!]?\\s*','i');
+ if(!wk.test(raw)&&await templateStep(raw,secs)){phase='idle';ui();return}
  if(wk.test(raw)){const ins=raw.replace(wk,'');setState('Thinking…');const sel=await grabSelection();
   out=await ai(sel?`You are a writing assistant inside a dictation app. Apply this spoken instruction to the selected text and return ONLY the rewritten text, nothing else.\nInstruction: ${ins}\nSelected text:\n"""${sel}"""`:`You are a writing assistant inside a dictation app. Do what this spoken instruction asks and return ONLY the text to insert at the cursor, nothing else (no preamble, no quotes).\nInstruction: ${ins}`,true);
   if(out==null){phase='idle';ui();toast(c.engine==='groq'?'Command Mode could not reach Groq. Check your key and try again.':'Command Mode needs the Groq engine. Pick it in Settings.');return}}
@@ -232,10 +237,41 @@ async function finish(raw,secs,t1,cont){const c=st.cfg;let out;const tf=performa
  const h={t:Date.now(),raw,out,words:words(out),rw:words(raw),secs,mode:c.mode};st.hist.unshift(h);st.hist=st.hist.slice(0,500);if(c.engine==='groq'){(st.use=st.use||[]).push({t:h.t,secs});st.use.sort((a,b)=>a.t-b.t)}save();renderRecent();
  if(c.autoPaste&&full){setState('Pasting…');const tp=performance.now();const ok=await paste(out);if(ok&&enter&&watcher){try{await D.watcher.enter()}catch{}}log('cleanup '+Math.round(tp-tf)+' ms, paste '+Math.round(performance.now()-tp)+' ms'+(t1?', total '+Math.round(performance.now()-t1)+' ms':''));if(c.notify&&ok)D.notification?.show({body:'Pasted '+h.words+' words'}).catch(()=>{})}
  phase='idle';ui();$('#live').textContent=out}
-async function paste(text){try{
+/* ---------- template mode ----------
+   "ceci est un template" (or a variant / the phrase set in Settings) on an open note turns it on.
+   Every dictation then fills the note's fields: Voxa reads the whole note (Ctrl+A, Ctrl+C), asks the AI to
+   fill in what was dictated, and replaces the note, only if the same window is still in front.
+   Values can follow the phrase directly. "fin du template", a fully filled note, or 10 min idle turns it off. */
+const TPL_IDLE=10*60000;let tpl=null;
+const tplOn=()=>!!tpl&&Date.now()<tpl.until;
+async function templateStep(raw,secs){const c=st.cfg;
+ if(tpl&&!tplOn())tpl=null;
+ if(tplOn()&&T.matchTemplateEnd(raw)){tpl=null;notify('Template mode off.');return true}
+ const start=T.matchTemplateStart(raw,c.tplPhrase);let answers;
+ if(start!==null){tpl={until:Date.now()+TPL_IDLE};answers=start;
+  if(!answers){notify('Template mode on. Dictate the values, then say "fin du template".');return true}}
+ else if(tplOn())answers=raw;
+ else return false;
+ tpl.until=Date.now()+TPL_IDLE;
+ if(c.engine!=='groq'||!keyOk){tpl=null;notify('Template mode needs the Groq engine and a key.');return true}
+ setState('Reading the template…');const note=await grabNote();
+ if(!note){notify('Template not filled: could not read the note. Click inside the note and try again.');return true}
+ setState('Filling the template…');
+ const reply=await ai(T.templatePrompt(note.text,applyDict(answers)),true,true);
+ const r=T.parseTemplateReply(reply);
+ if(!r||!T.filledLooksSafe(note.text,r.note)){log('template reply rejected: '+String(reply).slice(0,300));notify('Template not filled: the AI answer did not look right. Nothing was changed.');return true}
+ const h={t:Date.now(),raw,out:r.note,words:words(answers),rw:words(raw),secs,mode:'template'};st.hist.unshift(h);st.hist=st.hist.slice(0,500);
+ if(c.engine==='groq'){(st.use=st.use||[]).push({t:h.t,secs});st.use.sort((a,b)=>a.t-b.t)}save();renderRecent();
+ setState('Pasting…');const ok=await paste(r.note,{all:true,hwnd:note.hwnd});
+ if(!ok){notify('Template not replaced: you switched windows or the paste failed. The filled note is in Voxa history.');return true}
+ if(r.empty===0){tpl=null;notify('Template complete. Template mode off.')}
+ else $('#live').textContent='Template mode: '+(r.empty==null?'':r.empty+' field(s) left. ')+'Say "fin du template" to stop.';
+ return true}
+async function paste(text,opts){try{
  if(isWin()&&watcher){const res=new Promise(r=>{pendingPaste=r;setTimeout(()=>r('timeout'),4000)});
-  if(await D.watcher.paste(text)){const l=await res;pendingPaste=null;if(l==='pasted'){log('pasted '+text.length+' chars');return true}log('fast paste failed ('+l+'), using fallback')}else pendingPaste=null}
- await D.paste(text);log('pasted '+text.length+' chars');return true}
+  if(await D.watcher.paste(text,opts)){const l=await res;pendingPaste=null;if(l==='pasted'){log('pasted '+text.length+' chars');return true}
+   if(/window changed/.test(l))throw new Error('you switched to another window, so nothing was replaced');log('fast paste failed ('+l+'), using fallback')}else pendingPaste=null}
+ await D.paste(text,opts);log('pasted '+text.length+' chars');return true}
  catch(e){toast('Copied to history, but paste failed: '+String(e.message||e).slice(0,160));return false}}
 function ui(){const t=$('#talk');t.classList.toggle('rec',phase==='rec');t.classList.toggle('busy',phase==='busy');t.setAttribute('aria-label',phase==='rec'?'Stop dictation':'Start dictation');
  setState(phase==='rec'?'Listening…':phase==='busy'?'Working…':'Ready to listen');if(phase==='rec')$('#live').textContent=st.cfg.engine==='builtin'?'…':'Keep holding while you talk. Let go to paste.';
