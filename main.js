@@ -67,10 +67,9 @@ app.whenReady().then(() => {
     }
   });
   win.setMenu(null);
-  // First launch of the installed app: start with Windows by default (can be turned off in Settings).
-  if (autostartAvailable() && !fs.existsSync(data('autostart-init'))) {
-    try { setAutostart(true); writeAtomic(data('autostart-init'), '1', 0o644); } catch (e) { log('could not enable start with Windows: ' + e.message); }
-  }
+  // Re-check the startup entry on every launch: an update can remove it (the old uninstaller runs
+  // during updates), and the install folder can change. On by default, can be turned off in Settings.
+  try { ensureAutostart(); } catch (e) { log('could not check start with Windows: ' + e.message); }
   win.loadFile(path.join(__dirname, 'index.html'));
   win.on('close', e => { if (!quitting) { e.preventDefault(); win.hide(); } });
   tray = new Tray(nativeImage.createFromPath(path.join(__dirname, 'tray.png')));
@@ -186,6 +185,17 @@ handle('localCmd.set', async cmd => {
 const LOGIN = { args: ['--hidden'], name: 'Voxa' };
 function autostartAvailable() { return app.isPackaged && process.platform === 'win32'; }
 function setAutostart(on) { app.setLoginItemSettings({ openAtLogin: !!on, ...LOGIN }); }
+// The user's choice, kept in the data folder so it survives reinstalls. Missing file = on.
+const AUTO_FILE = data('autostart.json');
+function autostartWanted() { try { return JSON.parse(fs.readFileSync(AUTO_FILE, 'utf8')).enabled !== false; } catch { return true; } }
+function saveAutostartWanted(on) { writeAtomic(AUTO_FILE, JSON.stringify({ enabled: !!on }), 0o644); }
+function ensureAutostart() {
+  if (!autostartAvailable() || !autostartWanted()) return;
+  const s = app.getLoginItemSettings(LOGIN);
+  // Turned off in Task Manager > Startup apps: respect it and remember it.
+  if (s.openAtLogin && !s.executableWillLaunchAtLogin) { saveAutostartWanted(false); return; }
+  setAutostart(true);   // (re)creates the entry, pointing at the current Voxa.exe
+}
 function autostartState() {
   if (!autostartAvailable()) return { available: false, enabled: false };
   const s = app.getLoginItemSettings(LOGIN);
@@ -196,7 +206,7 @@ handle('autostart.get', () => autostartState());
 handle('autostart.set', on => {
   if (typeof on !== 'boolean') throw new Error('Invalid value');
   if (!autostartAvailable()) throw new Error('Available in the installed app only.');
-  setAutostart(on); return autostartState();
+  setAutostart(on); saveAutostartWanted(on); return autostartState();
 });
 handle('notify', text => {
   const body = G.text(text).slice(0, 240);
